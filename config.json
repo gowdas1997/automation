@@ -1,7 +1,7 @@
 {
   "companies": {
     "greenhouse": ["hackerrank", "cloudsek", "devrev", "groww", "rubrik", "databricks", "mongodb", "acryldata"],
-    "lever": ["acceldata", "neuron7", "cred", "meesho", "epifi", "3pillarglobal"],
+    "lever": ["acceldata", "neuron7", "cred", "meesho", "epifi"],
     "ashby": ["sarvam"]
   },
   "max_experience_years": 1.5,
