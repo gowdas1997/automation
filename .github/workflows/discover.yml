@@ -1,0 +1,33 @@
+name: discover-companies
+
+on:
+  schedule:
+    - cron: "17 20 * * 6" # every Sunday 01:47 IST
+  workflow_dispatch: # manual "Run workflow" button
+
+permissions:
+  contents: write # needed to save companies.json
+
+concurrency:
+  group: discover-companies
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Find companies with Karnataka or remote jobs
+        run: python3 discover.py
+
+      - name: Save companies found
+        run: |
+          git add -A companies.json 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update companies list"
+          git pull --rebase
+          git push

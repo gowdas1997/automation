@@ -1,0 +1,37 @@
+name: career-watch
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *" # every 10 minutes
+  workflow_dispatch: # manual "Run workflow" button
+
+permissions:
+  contents: write # needed to save seen.json
+
+concurrency:
+  group: career-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check jobs and send mail
+        env:
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python3 watcher.py
+
+      - name: Save already mailed jobs
+        run: |
+          git add -A seen.json 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update seen list"
+          git pull --rebase
+          git push
