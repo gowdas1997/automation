@@ -1,4 +1,4 @@
-name: career-watch
+name: automation
 
 on:
   schedule:
