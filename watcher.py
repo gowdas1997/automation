@@ -10,6 +10,7 @@ import os
 import re
 import smtplib
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +35,11 @@ URLS = {
     # India jobs only, 100 per page
     "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{}/postings?country=in&limit=100",
 }
+REQUESTS_PER_SECOND = 5  # to each website, so that it does not block us
+WORKERS_PER_SOURCE = 8
+_lock = threading.Lock()
+_next_time = {}  # website -> earliest time of the next request
+
 SENIOR = re.compile(
     r"\b(senior|sr|staff|principal|lead|manager|director|head|architect|vp|avp|chief|expert|distinguished|iii|iv)\b", re.I
 )
@@ -92,10 +98,26 @@ def days_old(posted):
     return max(0.0, (datetime.now(timezone.utc) - date).total_seconds() / 86400)
 
 
+def wait_for_turn(host):
+    """Space out the requests to one website."""
+    with _lock:
+        turn = max(time.monotonic(), _next_time.get(host, 0))
+        _next_time[host] = turn + 1 / REQUESTS_PER_SECOND
+    time.sleep(max(0, turn - time.monotonic()))
+
+
+def pause(host, seconds):
+    """The website says it is busy: hold back all requests to it."""
+    with _lock:
+        _next_time[host] = max(_next_time.get(host, 0), time.monotonic() + seconds)
+
+
 def get_json(url):
     """GET with up to 3 tries when the server is busy."""
     request = urllib.request.Request(url, headers={"User-Agent": "career-watch/1.0"})
+    host = urllib.parse.urlsplit(url).netloc
     for attempt in range(3):
+        wait_for_turn(host)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
@@ -103,7 +125,7 @@ def get_json(url):
             if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
                 raise
             wait = error.headers.get("Retry-After") or ""
-            time.sleep(min(int(wait), 30) if wait.isdigit() else 3 * (attempt + 1))
+            pause(host, min(int(wait), 30) if wait.isdigit() else 5 * (attempt + 1))
 
 
 def get_pages(source, company):
@@ -268,17 +290,18 @@ def main():
     targets = load_targets(config)
 
     new, looked_at, failed = [], [], 0
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        futures = [(s, c, pool.submit(check_company, s, c, n, config, seen)) for (s, c), n in targets.items()]
-        for source, company, future in futures:
-            try:
-                jobs, keys = future.result()
-            except Exception as error:  # one broken company must not stop the others
-                failed += 1
-                print(f"SKIP {source}/{company}: {error}")
-                continue
-            new += jobs
-            looked_at += keys
+    # One pool per source, so a slow website does not hold up the others
+    pools = {source: ThreadPoolExecutor(WORKERS_PER_SOURCE) for source, _ in targets}
+    futures = [(s, c, pools[s].submit(check_company, s, c, n, config, seen)) for (s, c), n in targets.items()]
+    for source, company, future in futures:
+        try:
+            jobs, keys = future.result()
+        except Exception as error:  # one broken company must not stop the others
+            failed += 1
+            print(f"SKIP {source}/{company}: {error}")
+            continue
+        new += jobs
+        looked_at += keys
 
     if targets and failed == len(targets):
         sys.exit("Every company failed, check the log above")
