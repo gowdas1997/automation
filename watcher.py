@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -46,21 +47,21 @@ NOT_A_PLACE = re.compile(
 
 
 def read_jobs(source, data):
-    """Convert each API's format into (id, title, locations, is_remote, url, description).
+    """Convert each API's format into (id, title, locations, is_remote, url, description, posted date).
 
     description is None when the list does not contain it."""
     if source == "greenhouse":
         for j in data["jobs"]:
             # Greenhouse has no remote field, only the location text and the title
             remote = bool(REMOTE.search(j["title"]))
-            yield j["id"], j["title"], [(j.get("location") or {}).get("name")], remote, j["absolute_url"], None
+            yield j["id"], j["title"], [(j.get("location") or {}).get("name")], remote, j["absolute_url"], None, j.get("first_published")
     elif source in ("lever", "lever_eu"):
         for j in data:
             cat = j.get("categories") or {}
             places = [cat.get("location"), *(cat.get("allLocations") or [])]
             lists = [f"{x.get('text')}\n{x.get('content')}" for x in j.get("lists") or []]
             text = "\n".join([j.get("descriptionPlain") or "", *lists, j.get("additionalPlain") or ""])
-            yield j["id"], j["text"], places, j.get("workplaceType") == "remote", j["hostedUrl"], text
+            yield j["id"], j["text"], places, j.get("workplaceType") == "remote", j["hostedUrl"], text, j.get("createdAt")
     elif source == "ashby":
         for j in data["jobs"]:
             if j.get("isListed") is False:
@@ -68,13 +69,27 @@ def read_jobs(source, data):
             extra = [s.get("location") for s in j.get("secondaryLocations") or []]
             kind = j.get("workplaceType")
             remote = kind == "Remote" if kind else bool(j.get("isRemote"))
-            yield j["id"], j["title"], [j.get("location"), *extra], remote, j["jobUrl"], j.get("descriptionPlain")
+            yield j["id"], j["title"], [j.get("location"), *extra], remote, j["jobUrl"], j.get("descriptionPlain"), j.get("publishedAt")
     elif source == "smartrecruiters":
         for j in data["content"]:
             loc = j.get("location") or {}
             parts = [loc.get("city"), loc.get("region"), "India"]
             url = f"https://jobs.smartrecruiters.com/{j['company']['identifier']}/{j['id']}"
-            yield j["id"], j["name"], [", ".join(p for p in parts if p)], bool(loc.get("remote")), url, None
+            yield j["id"], j["name"], [", ".join(p for p in parts if p)], bool(loc.get("remote")), url, None, j.get("releasedDate")
+
+
+def days_old(posted):
+    """Days since posting. None = the date is missing or not readable."""
+    try:
+        if isinstance(posted, (int, float)):  # Lever gives milliseconds
+            date = datetime.fromtimestamp(posted / 1000, timezone.utc)
+        else:
+            date = datetime.fromisoformat(posted)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - date).total_seconds() / 86400)
 
 
 def get_json(url):
@@ -103,7 +118,7 @@ def get_pages(source, company):
 def fetch(source, company, name=None):
     jobs = []
     for data in get_pages(source, company):
-        for job_id, title, places, remote, url, text in read_jobs(source, data):
+        for job_id, title, places, remote, url, text, posted in read_jobs(source, data):
             # dict.fromkeys removes duplicate locations but keeps their order
             places = list(dict.fromkeys(p.strip() for p in places if p))
             jobs.append({
@@ -115,6 +130,7 @@ def fetch(source, company, name=None):
                 "remote": remote,
                 "url": url,
                 "text": text,
+                "age": days_old(posted),
             })
     return jobs
 
@@ -163,8 +179,10 @@ def area(job, config):
 
 
 def is_candidate(job, config):
-    """Check title and place only; the description is read later."""
+    """Check date, title and place only; the description is read later."""
     title = job["title"]
+    if job["age"] is not None and job["age"] > config.get("max_age_days", 7):
+        return False
     return (
         not SENIOR.search(title)
         and contains(title, config["job_titles"] + config["other_titles"])
@@ -197,16 +215,18 @@ def check_company(source, company, name, config, seen):
 def send_mail(jobs, config):
     user = os.environ["MAIL_USER"]
     password = os.environ["MAIL_PASSWORD"].replace(" ", "")
-    # Karnataka first, then remote; jobs that do not say the experience come last
+    # Karnataka first, then remote; newest first in each group
     jobs = sorted(jobs, key=lambda j: (
-        area(j, config) == "remote", j["years"] is None, j["company"]
+        area(j, config) == "remote", 99 if j["age"] is None else j["age"]
     ))
 
     text, rows = [], []
     for j in jobs:
         tag = "[Remote] " if area(j, config) == "remote" else "[Karnataka] "
         years = "not given, check the job page" if j["years"] is None else f"from {j['years']:.1f} years"
-        info = f"Experience: {years} | Skills: {', '.join(j['skills']) or 'not found'}"
+        age = None if j["age"] is None else int(j["age"])
+        posted = {None: "date not given", 0: "today", 1: "1 day ago"}.get(age, f"{age} days ago")
+        info = f"Posted: {posted} | Experience: {years} | Skills: {', '.join(j['skills']) or 'not found'}"
         text.append(f"{tag}{j['title']}\n{j['company']} | {j['location']}\n{info}\n{j['url']}\n")
         rows.append(
             f"<p>{tag}<b><a href=\"{html.escape(j['url'])}\">{html.escape(j['title'])}</a></b>"
